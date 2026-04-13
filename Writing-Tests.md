@@ -93,6 +93,85 @@ The override lasts only for that test — MSW resets handlers between tests auto
 
 ---
 
+## How MSW works under the hood
+
+Understanding the full request interception chain helps when debugging test failures or writing new handlers.
+
+### Bootstrap chain
+
+When Vitest starts, `setupTests.js` runs before any test file:
+
+```
+setupTests.js
+  ├─ polyfills (TextEncoder, TextDecoder, ReadableStream, etc.)
+  ├─ configures Axios to use the fetch adapter (critical — see below)
+  ├─ server.listen({ onUnhandledRequest: 'error' })   ← MSW starts intercepting
+  ├─ afterEach → server.resetHandlers()                ← clears per-test overrides
+  └─ afterAll  → server.close()                        ← stops interception
+```
+
+`server` is created in `src/mocks/server.js` — it just calls `setupServer(...handlers)` with the handler array from `src/mocks/handlers.js`.
+
+### Request interception flow
+
+When a component calls a service (e.g. `recordsService.search()`), here is what actually happens:
+
+```
+Component
+  → recordsService.search(filters)
+    → axios.get('/api/records/search', { params })
+      → fetch('http://localhost:3000/api/records/search?name=...')   ← Axios fetch adapter
+        → MSW intercepts the fetch call (never hits the network)
+          → matched handler in handlers.js runs
+            → handler reads from db (src/mocks/data.js)
+              → returns HttpResponse.json(data)
+            → response flows back through fetch → Axios → service → component
+```
+
+**Key point:** no real HTTP request ever leaves the process. MSW patches the global `fetch` function so all requests are intercepted in-memory.
+
+### What's real vs. what's mocked
+
+| Layer | Real or mocked? |
+|---|---|
+| Component code | Real — your actual JSX and hooks run |
+| Service layer (`recordsService`, `lookupsService`) | Real — your actual Axios calls execute |
+| Axios | Real — it builds the request and parses the response |
+| Network / `fetch()` | **Mocked** — MSW intercepts here |
+| Backend API | **Mocked** — `handlers.js` acts as a fake Spring Boot controller |
+| Database | **Mocked** — `data.js` provides an in-memory store with seed data |
+
+This means your tests exercise the full frontend stack (component → hook → service → Axios) with only the network boundary faked.
+
+### The mock data layer (`src/mocks/data.js`)
+
+`data.js` exports a `db` object that simulates a database with seed records. The handlers use it like a real backend would use a repository:
+
+| `db` method | Spring Boot equivalent |
+|---|---|
+| `db.findAll()` | `repository.findAll()` |
+| `db.findById(id)` | `repository.findById(id)` |
+| `db.search(filters)` | `repository.findAll(spec)` with filter predicates |
+| `db.create(body)` | `repository.save(new Entity(...))` — generates a UUID |
+| `db.update(id, body)` | `repository.save(existing.merge(body))` |
+
+Seed records are defined at the top of `data.js` and loaded into memory when the module is first imported. Each test gets a fresh copy because `server.resetHandlers()` runs after every test.
+
+### Why the fetch adapter matters
+
+Axios defaults to `XMLHttpRequest` in browser-like environments (jsdom). MSW v2 intercepts `fetch`, not `XMLHttpRequest`. Without the fetch adapter, Axios requests would bypass MSW entirely and fail with network errors.
+
+This is configured in `setupTests.js`:
+
+```js
+import fetchAdapter from '@haverstack/axios-fetch-adapter';
+axios.defaults.adapter = fetchAdapter;
+```
+
+If you ever see `Network Error` or `ECONNREFUSED` in tests, the first thing to check is whether the fetch adapter is configured.
+
+---
+
 ## Testing forms and validation
 
 Test the user's experience, not the internal form state. Use `fireEvent` or `userEvent` to interact with fields and check what appears on screen.
